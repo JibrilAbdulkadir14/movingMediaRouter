@@ -6,12 +6,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Run the router or only its automated tests
+        description: Check connections without sending, sync new media, or run offline tests
         type: choice
         options:
+          - check
           - sync
           - tests
-        default: sync
+        default: check
   push:
     branches: [main]
     paths:
@@ -37,8 +38,8 @@ jobs:
       run:
         working-directory: DiscordTelegramMediaRouter
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
       - run: python -m pip install -r requirements.txt
@@ -50,7 +51,7 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'schedule' ||
-       (github.event_name == 'workflow_dispatch' && inputs.mode == 'sync'))
+       (github.event_name == 'workflow_dispatch' && (inputs.mode == 'check' || inputs.mode == 'sync')))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -59,6 +60,7 @@ jobs:
       run:
         working-directory: DiscordTelegramMediaRouter
     env:
+      ROUTER_MODE: ${{ inputs.mode || 'sync' }}
       DISCORD_GUILD_ID: '987533334894772284'
       DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -66,17 +68,17 @@ jobs:
       TELEGRAM_OWNER_USER_ID: ${{ secrets.TELEGRAM_OWNER_USER_ID }}
       ROUTER_CONFIG_JSON: ${{ secrets.ROUTER_CONFIG_JSON }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: main
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
       - run: python -m pip install -r requirements.txt
-      - name: Register Telegram topics and forward Discord media
+      - name: Check bot access or forward new media
         run: python media_router.py
       - name: Save forwarding progress even after a partial failure
-        if: ${{ always() && !cancelled() }}
+        if: ${{ always() && !cancelled() && inputs.mode != 'check' }}
         working-directory: .
         run: |
           set -euo pipefail
