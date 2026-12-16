@@ -150,6 +150,72 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual([c.args[1] for c in api.call_args_list], ["sendPhoto", "sendDocument"])
         self.assertTrue(all(c.kwargs["data"]["message_thread_id"] == "20" for c in api.call_args_list))
 
+    def static_env(self):
+        return {"DISCORD_BOT_TOKEN": "d", "DISCORD_GUILD_ID": "guild",
+                "TELEGRAM_BOT_TOKEN": "test", "TELEGRAM_GROUP_ID": "-10077",
+                "ROUTER_CONFIG_JSON": '{"topics":{"20":{"name":"Clips"}},"channel_overrides":{"10":"20"}}'}
+
+    def test_saved_routes_without_owner_ignore_old_commands_and_stale_topics(self):
+        self.state["topics"] = {"11": {"name": "Old"}}
+        router.save_state(self.state)
+        channels = [{"id": "10", "name": "Renamed"}, {"id": "12", "name": "Old"}]
+        with patch.dict(os.environ, self.static_env(), clear=True), patch.object(router, "check_bots"), \
+             patch.object(router, "poll_registration_commands") as poll, \
+             patch.object(router, "list_channels", return_value=channels), \
+             patch.object(router, "process_channel", return_value=0) as process:
+            router.main()
+        poll.assert_not_called()
+        process.assert_called_once()
+        self.assertEqual(process.call_args.args[4:6], (channels[0], "20"))
+        self.assertEqual(router.load_state()["topics"], self.state["topics"])
+
+    def test_check_mode_does_not_write_forward_or_consume_telegram_updates(self):
+        env = dict(self.static_env(), ROUTER_MODE="check", TELEGRAM_OWNER_USER_ID="999")
+        channels = [{"id": "10", "type": 0, "name": "Renamed"}]
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(router, "telegram", side_effect=[{"id": 77}, {"id": -10077, "is_forum": True}, {"status": "administrator"}]) as tg, \
+             patch.object(router, "discord_request", side_effect=[{"flags": 1 << 19}, channels, [{"id": "9"}]]) as dc, \
+             patch.object(router, "save_state") as save, patch.object(router, "send_media") as send:
+            router.main()
+        self.assertEqual([call.args[1] for call in tg.call_args_list], ["getMe", "getChat", "getChatMember"])
+        self.assertEqual(dc.call_args.args[1], "/channels/10/messages")
+        save.assert_not_called()
+        send.assert_not_called()
+
+    def test_missing_intent_prevents_cursor_initialization(self):
+        with patch.dict(os.environ, self.static_env(), clear=True), \
+             patch.object(router, "discord_request", return_value={"flags": 0}), \
+             patch.object(router, "telegram") as tg, patch.object(router, "save_state") as save:
+            with self.assertRaisesRegex(RuntimeError, "Message Content Intent"):
+                router.main()
+        tg.assert_not_called()
+        save.assert_not_called()
+
+    def test_blocked_bot_cannot_initialize(self):
+        with patch.dict(os.environ, self.static_env(), clear=True), \
+             patch.object(router, "discord_request", return_value={"flags": 1 << 18}), \
+             patch.object(router, "telegram", side_effect=[{"id": 77}, {"id": -10077, "is_forum": True}, {"status": "left"}]), \
+             patch.object(router, "process_discord") as process:
+            with self.assertRaisesRegex(RuntimeError, "Add the Telegram bot"):
+                router.main()
+        process.assert_not_called()
+
+    def test_no_owner_and_no_topic_inventory_fails_closed(self):
+        env = dict(self.static_env(), ROUTER_CONFIG_JSON="{}")
+        with patch.dict(os.environ, env, clear=True), patch.object(router, "telegram") as tg, \
+             patch.object(router, "process_discord") as process:
+            with self.assertRaisesRegex(RuntimeError, "No Telegram topics registered"):
+                router.main()
+        tg.assert_not_called()
+        process.assert_not_called()
+
+    def test_no_history_on_populated_channel_keeps_it_uninitialized(self):
+        ch = {"id": "10", "name": "Clips", "last_message_id": "123"}
+        with patch.object(router, "discord_request", return_value=[]):
+            with self.assertRaises(router.HistoryUnavailable):
+                router.process_channel("d", "t", "group", self.state, ch, "20", None)
+        self.assertEqual(self.state["channels"], {})
+
     def test_missing_configuration_lists_all_names_without_values(self):
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaisesRegex(RuntimeError, "DISCORD_BOT_TOKEN.*TELEGRAM_BOT_TOKEN.*TELEGRAM_GROUP_ID.*TELEGRAM_OWNER_USER_ID"):
@@ -170,7 +236,7 @@ class DeliveryTests(unittest.TestCase):
             args[-1]["telegram_offset"] = 12
             args[-1]["topics"] = {"20": {"name": "WTJ"}}
         with patch.dict(os.environ, env), patch.object(router, "poll_registration_commands", side_effect=poll), \
-             patch.object(router, "process_discord", side_effect=RuntimeError("failed")):
+             patch.object(router, "check_bots"), patch.object(router, "process_discord", side_effect=RuntimeError("failed")):
             with self.assertRaisesRegex(RuntimeError, "failed"):
                 router.main()
         self.assertEqual(router.load_state()["telegram_offset"], 12)
