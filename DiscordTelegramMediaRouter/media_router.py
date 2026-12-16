@@ -46,6 +46,10 @@ class TelegramHttpError(RuntimeError):
         super().__init__(f"Telegram HTTP {status_code}: {description}")
 
 
+class HistoryUnavailable(RuntimeError):
+    """Discord can return an empty list when the bot lacks history access."""
+
+
 class MediaTooLarge(ValueError):
     """A media attachment cannot be uploaded through the hosted Bot API."""
 
@@ -309,7 +313,12 @@ def poll_registration_commands(token: str, group_id: str, owner_user_id: str, st
 
 
 def list_channels(token: str, guild_id: str) -> list[dict]:
-    data = discord_request(token, f"/guilds/{guild_id}/channels")
+    try:
+        data = discord_request(token, f"/guilds/{guild_id}/channels")
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code in (403, 404):
+            raise RuntimeError("The Discord bot cannot access this server. Ask a server manager to install it and grant View Channel and Read Message History") from None
+        raise
     return sorted((ch for ch in data if ch.get("type") in (0, 5)), key=lambda ch: ch.get("name", "").lower())
 
 
@@ -443,14 +452,15 @@ def send_media(token: str, group_id: str, topic_id: str, item: dict):
     raise RuntimeError("Telegram did not accept the upload")
 
 
-def process_discord(token: str, guild_id: str, telegram_token: str, group_id: str, state: dict, *, overrides=None):
+def process_discord(token: str, guild_id: str, telegram_token: str, group_id: str, state: dict, *, overrides=None, active_topics=None):
     channels = list_channels(token, guild_id)
     print(f"Found {len(channels)} Discord text/announcement channels")
     if not channels:
         raise RuntimeError("No Discord text channels found; check the server ID and bot membership")
     routes = {}
+    topics = state["topics"] if active_topics is None else active_topics
     for ch in channels:
-        target, explanation = resolve_channel_route(ch, state["topics"], overrides or {})
+        target, explanation = resolve_channel_route(ch, topics, overrides or {})
         routes[ch["id"]] = target
         label = "matched Telegram topic" if target else "SKIPPED (no safe topic match)"
         print(f"  {channel_label(ch)} -> {label} [{explanation}]")
@@ -469,6 +479,9 @@ def process_discord(token: str, guild_id: str, telegram_token: str, group_id: st
         try:
             skipped_oversized += process_channel(token, telegram_token, group_id, state, ch, route, cursor) or 0
             processed += 1
+        except HistoryUnavailable:
+            print(f"::warning::No history returned for {channel_label(ch)}. Check Read Message History. No progress was changed")
+            continue
         except requests.HTTPError as exc:
             if exc.response is not None and exc.response.status_code in (403, 404):
                 print(f"  Skipped {channel_label(ch)}: Discord bot cannot access this channel")
@@ -485,6 +498,8 @@ def process_channel(token: str, telegram_token: str, group_id: str, state: dict,
     cid = ch["id"]
     if cursor is None:
         latest = discord_request(token, f"/channels/{cid}/messages", {"limit": 1})
+        if not latest and ch.get("last_message_id"):
+            raise HistoryUnavailable("No readable history for a channel with a last message ID")
         state["channels"][cid] = {
             "last_message_id": latest[0]["id"] if latest else "0",
             "last_attachment_index": len(media_attachments(latest[0])) if latest else 0,
@@ -515,27 +530,100 @@ def process_channel(token: str, telegram_token: str, group_id: str, state: dict,
     return skipped_oversized
 
 
+def check_bots(discord_token, telegram_token, group_id):
+    """Check the bot identities and destination before moving any cursors."""
+    try:
+        app = discord_request(discord_token, "/applications/@me")
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code in (401, 403):
+            raise RuntimeError("Discord rejected DISCORD_BOT_TOKEN. Use the bot token from the Developer Portal") from None
+        raise
+    # Discord Application Flags: GATEWAY_MESSAGE_CONTENT and its limited variant.
+    if not int(app.get("flags", 0)) & ((1 << 18) | (1 << 19)):
+        raise RuntimeError("Enable Message Content Intent on the Discord application's Bot page before syncing")
+    me = telegram(telegram_token, "getMe")
+    chat = telegram(telegram_token, "getChat", data={"chat_id": group_id})
+    if str(chat.get("id")) != group_id or not chat.get("is_forum"):
+        raise RuntimeError("TELEGRAM_GROUP_ID must identify the configured Telegram group with topics enabled")
+    member = telegram(telegram_token, "getChatMember", data={"chat_id": group_id, "user_id": me["id"]})
+    role = member.get("status")
+    if role not in {"member", "administrator", "creator", "restricted"} or (role == "restricted" and not member.get("is_member")):
+        raise RuntimeError("Add the Telegram bot to the destination group before syncing")
+    if role in {"member", "restricted"}:
+        rights = member if role == "restricted" else chat.get("permissions")
+        if rights is not None and not all(rights.get(k) for k in ("can_send_photos", "can_send_videos", "can_send_documents")):
+            raise RuntimeError("Allow the Telegram bot to post photos, videos and original media files in this group")
+    print("Bot authentication and Telegram group checks passed")
+
+
+def check_routes(token, guild_id, topics, overrides):
+    """Read one message per matched channel. Never send, poll updates or save state."""
+    channels = list_channels(token, guild_id)
+    matched = readable = empty = 0
+    for ch in channels:
+        target, reason = resolve_channel_route(ch, topics, overrides)
+        if target is None:
+            continue
+        matched += 1
+        try:
+            page = discord_request(token, f"/channels/{ch['id']}/messages", {"limit": 1})
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code in (403, 404):
+                continue
+            raise
+        if page:
+            readable += 1
+        else:
+            empty += 1
+    print(f"Topics: {len(topics)}. Discord channels: {len(channels)}. Matched: {matched}. "
+          f"History confirmed: {readable}. Empty or no history permission: {empty}. Inaccessible: {matched - readable - empty}.")
+    if not matched:
+        raise RuntimeError("No Discord channels match the configured Telegram topics. Check the bot's server membership and routing configuration")
+    if not readable:
+        raise RuntimeError("Could not verify any matched channel history. Check View Channel and Read Message History or add a post to an empty channel")
+    if readable < matched:
+        print("::warning::Some matched channels were empty or inaccessible. Check channel permission overrides")
+    print("Read-only check complete. No Telegram uploads, commands or progress changes were made")
+
+
 def main():
-    required = ("DISCORD_BOT_TOKEN", "DISCORD_GUILD_ID", "TELEGRAM_BOT_TOKEN", "TELEGRAM_GROUP_ID", "TELEGRAM_OWNER_USER_ID")
+    check_only = os.environ.get("ROUTER_MODE", "sync") == "check"
+    required = ("DISCORD_BOT_TOKEN", "DISCORD_GUILD_ID", "TELEGRAM_BOT_TOKEN", "TELEGRAM_GROUP_ID")
     missing = [name for name in required if not os.environ.get(name, "").strip()]
+    owner_id = os.environ.get("TELEGRAM_OWNER_USER_ID", "").strip()
     if missing:
-        raise RuntimeError("Missing GitHub Actions secrets/configuration: " + ", ".join(missing))
+        hint = "" if owner_id or os.environ.get("ROUTER_CONFIG_JSON", "").strip() else "; also set ROUTER_CONFIG_JSON or TELEGRAM_OWNER_USER_ID for topic registration"
+        raise RuntimeError("Missing GitHub Actions secrets/configuration: " + ", ".join(missing) + hint)
     discord_token = get_secret("DISCORD_BOT_TOKEN")
     guild_id = get_secret("DISCORD_GUILD_ID")
     telegram_token = get_secret("TELEGRAM_BOT_TOKEN")
     group_id = get_secret("TELEGRAM_GROUP_ID")
-    owner_id = get_secret("TELEGRAM_OWNER_USER_ID")
-    state = load_state()
     config = load_routing_config()
     for name, current in (("discord_guild_id", guild_id), ("telegram_group_id", group_id)):
         if name in config and str(config[name]) != current:
             raise RuntimeError(f"Private routing configuration {name} does not match the connected group")
-    state["topics"].update(config["topics"])
+    state = load_state()
+    if owner_id:
+        state["topics"].update(config["topics"])
+    elif not config["topics"]:
+        raise RuntimeError("No Telegram topics registered. Set ROUTER_CONFIG_JSON with topic IDs or configure TELEGRAM_OWNER_USER_ID for /bind")
+    if owner_id and not check_only:
+        try:
+            poll_registration_commands(telegram_token, group_id, owner_id, state)
+        finally:
+            save_state(state)
+    topics = state["topics"] if owner_id else config["topics"]
+    if not topics:
+        raise RuntimeError("No Telegram topics registered. Configure topic IDs or use /bind with your owner account and run sync")
+    check_bots(discord_token, telegram_token, group_id)
+    if check_only:
+        check_routes(discord_token, guild_id, topics, config["channel_overrides"])
+        return
+    # Static routes are authoritative when commands are disabled. Keep any prior
+    # owner registrations encrypted but out of the active matching inventory.
     try:
-        poll_registration_commands(telegram_token, group_id, owner_id, state)
-        if not state["topics"]:
-            raise RuntimeError("No Telegram topics registered. Send /bind Exact Topic Name inside each destination topic from your configured owner account")
-        process_discord(discord_token, guild_id, telegram_token, group_id, state, overrides=config["channel_overrides"])
+        process_discord(discord_token, guild_id, telegram_token, group_id, state,
+                        overrides=config["channel_overrides"], active_topics=topics)
     finally:
         save_state(state)
 
