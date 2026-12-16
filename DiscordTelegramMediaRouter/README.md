@@ -15,8 +15,8 @@ Standard text and announcement channels are supported. Forum/media threads and D
 
 1. Use your existing Telegram bot, or create one with the official BotFather.
 2. Add it to the destination supergroup and allow it to post photos/videos in forum topics.
-3. Save the bot token as `TELEGRAM_BOT_TOKEN`, the group ID as `TELEGRAM_GROUP_ID`, and your Telegram user ID as `TELEGRAM_OWNER_USER_ID`.
-4. Store the existing topic IDs/names and explicit channel-to-topic overrides in the `ROUTER_CONFIG_JSON` secret. Do not upload your real private mapping to this public repository.
+3. Save the bot token as `TELEGRAM_BOT_TOKEN` and the group ID as `TELEGRAM_GROUP_ID`. Set `TELEGRAM_OWNER_USER_ID` only if you want to manage topics with commands. Without it the router uses only the topics in `ROUTER_CONFIG_JSON` and never polls Telegram updates.
+4. Store the existing topic IDs/names and explicit channel-to-topic overrides in the `ROUTER_CONFIG_JSON` secret. Keep the private mapping out of source control.
 
 For a topic not in the private configuration, send `/bind Exact Topic Name` inside that topic from the configured owner account. Commands are processed by the next sync. Other members cannot register or change routes.
 
@@ -29,9 +29,9 @@ The bot cannot list all old Telegram forum topics by itself. Topic IDs must come
 ## Start and verify
 
 1. Open **Actions → Discord photos and videos to Telegram topics → Run workflow**.
-2. Leave mode as `sync` and run it. Mode `tests` runs the automated tests without connecting the bots.
+2. Run `check` first. It reads permissions, topic matches and one message per matched channel without uploading media, consuming commands or recording progress. An empty channel cannot prove history access. Mode `tests` runs offline.
 3. Confirm that the run finds registered topics and matched channels. Private channel/topic names are omitted from public logs.
-4. The first successful run initializes each matched channel at its newest message, skipping history.
+4. Run `sync` or wait for the next scheduled sync. Each readable channel starts at its newest post, skipping history. Check mode does not initialize channels.
 5. Post a new photo or video in a matched Discord channel. A direct Discord-hosted image/video attachment URL also qualifies. Check that the actual file arrives in the matching Telegram topic after the next sync.
 
 The schedule runs about every 10 minutes and can be delayed by GitHub. Your computer does not need to stay awake.
