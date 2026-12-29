@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.private/
+.env.*
+!.env.example
+*.log
+session*.json
+*.session
+*.session-journal
+credentials.json
+token.json
+tokens.json
+auth.json
+_scan_telegram_qr.html
