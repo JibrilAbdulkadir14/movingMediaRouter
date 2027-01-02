@@ -94,11 +94,11 @@ jobs:
             echo "should_run=true" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
-          # One-time skip: Dec 25 evening and Dec 26 early morning Calgary syncs (including delays before 6 AM).
+          # One-time skip: Jan 1 evening and Jan 2 early morning Calgary syncs (including delays before 6 AM).
           local_slot=$(TZ=America/Edmonton date +%Y-%m-%dT%H)
           case "$local_slot" in
-            2026-12-25T22|2026-12-25T23|2026-12-26T00|2026-12-26T01|2026-12-26T02|2026-12-26T03|2026-12-26T04|2026-12-26T05)
-              echo "Skipping the Dec 25 10 PM / Dec 26 2 AM Calgary sync by request"
+            2027-01-01T22|2027-01-01T23|2027-01-02T00|2027-01-02T01|2027-01-02T02|2027-01-02T03|2027-01-02T04|2027-01-02T05)
+              echo "Skipping the Jan 1 10 PM / Jan 2 2 AM Calgary sync by request"
               echo "should_run=false" >> "${GITHUB_OUTPUT}"
               exit 0
               ;;
